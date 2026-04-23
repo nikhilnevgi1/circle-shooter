@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CIRCLE SHOOTER</title>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    overflow: hidden;
+    font-family: 'Press Start 2P', monospace;
+  }
+  #wrapper {
+    position: relative;
+    width: 800px;
+    height: 600px;
+  }
+  canvas {
+    display: block;
+    cursor: crosshair;
+  }
+  #scanlines {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    pointer-events: none;
+    background: repeating-linear-gradient(
+      to bottom,
+      transparent 0px,
+      transparent 3px,
+      rgba(0,0,0,0.18) 3px,
+      rgba(0,0,0,0.18) 4px
+    );
+  }
+</style>
+</head>
+<body>
+<div id="wrapper">
+  <canvas id="game" width="800" height="600"></canvas>
+  <div id="scanlines"></div>
+</div>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const CX = W / 2, CY = H / 2;
+
+// ── State ────────────────────────────────────────────────────────────────────
+const state = {
+  phase: 'start', // 'start' | 'playing' | 'dead' | 'gameover'
+  score: 0,
+  highScore: parseInt(localStorage.getItem('cs_hi') || '0'),
+  lives: 3,
+  wave: 1,
+  killCount: 0,
+  waveKillTarget: 8,
+  waveTimer: 0,
+  invincibleTimer: 0,
+  lastTime: 0
+};
+
+const mouse = { x: CX, y: CY };
+const projectiles = [];
+const enemies = [];
+const particles = [];
+
+// ── Player ───────────────────────────────────────────────────────────────────
+const player = {
+  x: CX, y: CY,
+  angle: 0,
+  radius: 14,
+  shootCooldown: 0,
+  SHOOT_DELAY: 180, // ms
+
+  update(dt) {
+    this.angle = Math.atan2(mouse.y - this.y, mouse.x - this.x);
+    if (this.shootCooldown > 0) this.shootCooldown -= dt;
+  },
+
+  shoot() {
+    if (this.shootCooldown > 0) return;
+    this.shootCooldown = this.SHOOT_DELAY;
+    const speed = 520;
+    projectiles.push(new Projectile(
+      this.x, this.y,
+      Math.cos(this.angle) * speed,
+      Math.sin(this.angle) * speed
+    ));
+  },
+
+  draw() {
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+
+    // Body glow
+    ctx.shadowBlur = 18;
+    ctx.shadowColor = '#0ff';
+
+    // Base circle
+    ctx.beginPath();
+    ctx.arc(0, 0, this.radius, 0, Math.PI * 2);
+    ctx.fillStyle = '#001a1a';
+    ctx.fill();
+    ctx.strokeStyle = '#0ff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Barrel
+    ctx.beginPath();
+    ctx.moveTo(4, -3);
+    ctx.lineTo(this.radius + 8, -3);
+    ctx.lineTo(this.radius + 8, 3);
+    ctx.lineTo(4, 3);
+    ctx.closePath();
+    ctx.fillStyle = '#0ff';
+    ctx.fill();
+
+    // Inner dot
+    ctx.beginPath();
+    ctx.arc(0, 0, 4, 0, Math.PI * 2);
+    ctx.fillStyle = '#0ff';
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.restore();
+
+    // Invincibility flash
+    if (state.invincibleTimer > 0 && Math.floor(state.invincibleTimer / 80) % 2 === 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.radius + 6, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255,255,100,0.6)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+};
+
+// ── Projectile ───────────────────────────────────────────────────────────────
+class Projectile {
+  constructor(x, y, vx, vy) {
+    this.x = x; this.y = y;
+    this.vx = vx; this.vy = vy;
+    this.radius = 4;
+    this.dead = false;
+  }
+  update(dt) {
+    const s = dt / 1000;
+    this.x += this.vx * s;
+    this.y += this.vy * s;
+    if (this.x < -10 || this.x > W + 10 || this.y < -10 || this.y > H + 10) this.dead = true;
+  }
+  draw() {
+    ctx.save();
+    ctx.shadowBlur = 12;
+    ctx.shadowColor = '#fff';
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ── Enemy ────────────────────────────────────────────────────────────────────
+const NEON_COLORS = ['#f0f', '#ff0', '#f80', '#0f8', '#f44', '#44f'];
+
+class Enemy {
+  constructor() {
+    // spawn on a random edge
+    const edge = Math.floor(Math.random() * 4);
+    if (edge === 0) { this.x = Math.random() * W; this.y = -30; }
+    else if (edge === 1) { this.x = W + 30; this.y = Math.random() * H; }
+    else if (edge === 2) { this.x = Math.random() * W; this.y = H + 30; }
+    else { this.x = -30; this.y = Math.random() * H; }
+
+    const tier = Math.random();
+    if (tier > 0.75) {
+      this.radius = 28 + Math.random() * 10; // big
+      this.hp = 3;
+      this.maxHp = 3;
+      this.points = 30;
+    } else if (tier > 0.4) {
+      this.radius = 16 + Math.random() * 6; // medium
+      this.hp = 2;
+      this.maxHp = 2;
+      this.points = 15;
+    } else {
+      this.radius = 8 + Math.random() * 4; // small
+      this.hp = 1;
+      this.maxHp = 1;
+      this.points = 10;
+    }
+
+    const baseSpeed = 55 + state.wave * 10;
+    const speed = baseSpeed + Math.random() * 30;
+    const dx = CX - this.x, dy = CY - this.y;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    this.vx = (dx / len) * speed;
+    this.vy = (dy / len) * speed;
+
+    this.color = NEON_COLORS[Math.floor(Math.random() * NEON_COLORS.length)];
+    this.dead = false;
+    this.hitFlash = 0;
+  }
+
+  update(dt) {
+    const s = dt / 1000;
+    this.x += this.vx * s;
+    this.y += this.vy * s;
+    if (this.hitFlash > 0) this.hitFlash -= dt;
+  }
+
+  hit() {
+    this.hp--;
+    this.hitFlash = 120;
+    if (this.hp <= 0) {
+      this.dead = true;
+      spawnParticles(this.x, this.y, this.color, 12);
+      state.score += this.points;
+      state.killCount++;
+    }
+  }
+
+  draw() {
+    ctx.save();
+    const flash = this.hitFlash > 0;
+    ctx.shadowBlur = flash ? 30 : 14;
+    ctx.shadowColor = flash ? '#fff' : this.color;
+
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+    ctx.fillStyle = flash ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.4)';
+    ctx.fill();
+    ctx.strokeStyle = flash ? '#fff' : this.color;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // HP pips
+    if (this.maxHp > 1) {
+      for (let i = 0; i < this.maxHp; i++) {
+        const px = this.x - (this.maxHp - 1) * 5 + i * 10;
+        const py = this.y;
+        ctx.beginPath();
+        ctx.arc(px, py, 3, 0, Math.PI * 2);
+        ctx.fillStyle = i < this.hp ? this.color : 'rgba(255,255,255,0.2)';
+        ctx.fill();
+      }
+    }
+
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+}
+
+// ── Particles ─────────────────────────────────────────────────────────────────
+class Particle {
+  constructor(x, y, color) {
+    this.x = x; this.y = y;
+    const a = Math.random() * Math.PI * 2;
+    const spd = 60 + Math.random() * 140;
+    this.vx = Math.cos(a) * spd;
+    this.vy = Math.sin(a) * spd;
+    this.life = 500 + Math.random() * 300;
+    this.maxLife = this.life;
+    this.radius = 2 + Math.random() * 3;
+    this.color = color;
+    this.dead = false;
+  }
+  update(dt) {
+    const s = dt / 1000;
+    this.x += this.vx * s;
+    this.y += this.vy * s;
+    this.vx *= 0.95;
+    this.vy *= 0.95;
+    this.life -= dt;
+    if (this.life <= 0) this.dead = true;
+  }
+  draw() {
+    const alpha = this.life / this.maxLife;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = this.color;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.radius * alpha, 0, Math.PI * 2);
+    ctx.fillStyle = this.color;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) particles.push(new Particle(x, y, color));
+}
+
+// ── Spawn Manager ─────────────────────────────────────────────────────────────
+const spawn = {
+  timer: 0,
+  interval() {
+    return Math.max(400, 1800 - state.wave * 120);
+  },
+  update(dt) {
+    this.timer += dt;
+    if (this.timer >= this.interval()) {
+      this.timer = 0;
+      const count = 1 + Math.floor(state.wave / 3);
+      for (let i = 0; i < count; i++) enemies.push(new Enemy());
+    }
+  }
+};
+
+// ── Collision ─────────────────────────────────────────────────────────────────
+function dist(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+function checkCollisions() {
+  // Projectile vs Enemy
+  for (const p of projectiles) {
+    if (p.dead) continue;
+    for (const e of enemies) {
+      if (e.dead) continue;
+      if (dist(p, e) < p.radius + e.radius) {
+        p.dead = true;
+        e.hit();
+        break;
+      }
+    }
+  }
+
+  // Enemy vs Player
+  if (state.invincibleTimer > 0) return;
+  for (const e of enemies) {
+    if (e.dead) continue;
+    if (dist(e, player) < e.radius + player.radius - 4) {
+      e.dead = true;
+      spawnParticles(e.x, e.y, e.color, 8);
+      state.lives--;
+      state.invincibleTimer = 2000;
+      spawnParticles(player.x, player.y, '#ff0', 16);
+      if (state.lives <= 0) {
+        state.phase = 'gameover';
+        if (state.score > state.highScore) {
+          state.highScore = state.score;
+          localStorage.setItem('cs_hi', state.highScore);
+        }
+      }
+      break;
+    }
+  }
+}
+
+// ── HUD ───────────────────────────────────────────────────────────────────────
+function drawHUD() {
+  ctx.save();
+  ctx.font = '12px "Press Start 2P"';
+  ctx.fillStyle = '#0ff';
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = '#0ff';
+  ctx.fillText(`SCORE ${String(state.score).padStart(6, '0')}`, 12, 24);
+
+  ctx.fillStyle = '#f0f';
+  ctx.shadowColor = '#f0f';
+  ctx.textAlign = 'right';
+  ctx.fillText(`WAVE ${state.wave}`, W - 12, 24);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#f44';
+  ctx.shadowColor = '#f44';
+  for (let i = 0; i < state.lives; i++) {
+    ctx.fillText('♥', 12 + i * 20, 46);
+  }
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+// ── Wave Banner ───────────────────────────────────────────────────────────────
+let waveBanner = 0;
+function updateWave(dt) {
+  if (state.killCount >= state.waveKillTarget) {
+    state.killCount = 0;
+    state.wave++;
+    state.waveKillTarget = 8 + state.wave * 2;
+    waveBanner = 1800;
+  }
+  if (waveBanner > 0) {
+    waveBanner -= dt;
+    const alpha = Math.min(1, waveBanner / 400);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = '28px "Press Start 2P"';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff0';
+    ctx.shadowBlur = 20;
+    ctx.shadowColor = '#ff0';
+    ctx.fillText(`WAVE ${state.wave}`, CX, CY - 40);
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+}
+
+// ── Screens ───────────────────────────────────────────────────────────────────
+function drawStart() {
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  // Title
+  ctx.font = '38px "Press Start 2P"';
+  ctx.fillStyle = '#0ff';
+  ctx.shadowBlur = 24;
+  ctx.shadowColor = '#0ff';
+  ctx.fillText('CIRCLE', CX, CY - 80);
+  ctx.fillStyle = '#f0f';
+  ctx.shadowColor = '#f0f';
+  ctx.fillText('SHOOTER', CX, CY - 35);
+
+  ctx.shadowBlur = 0;
+  ctx.font = '10px "Press Start 2P"';
+  ctx.fillStyle = '#fff';
+  const blink = Math.floor(Date.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText('PRESS SPACE OR CLICK TO START', CX, CY + 30);
+
+  ctx.font = '9px "Press Start 2P"';
+  ctx.fillStyle = '#888';
+  ctx.fillText(`HI-SCORE  ${String(state.highScore).padStart(6, '0')}`, CX, CY + 60);
+
+  ctx.font = '8px "Press Start 2P"';
+  ctx.fillStyle = '#555';
+  ctx.fillText('MOUSE AIM  •  CLICK / SPACE TO SHOOT', CX, CY + 90);
+  ctx.restore();
+}
+
+function drawGameOver() {
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  ctx.font = '32px "Press Start 2P"';
+  ctx.fillStyle = '#f44';
+  ctx.shadowBlur = 20;
+  ctx.shadowColor = '#f44';
+  ctx.fillText('GAME OVER', CX, CY - 70);
+
+  ctx.shadowBlur = 0;
+  ctx.font = '12px "Press Start 2P"';
+  ctx.fillStyle = '#ff0';
+  ctx.fillText(`SCORE   ${String(state.score).padStart(6, '0')}`, CX, CY - 20);
+
+  ctx.fillStyle = '#0ff';
+  ctx.fillText(`HI-SCORE ${String(state.highScore).padStart(6, '0')}`, CX, CY + 10);
+
+  ctx.font = '9px "Press Start 2P"';
+  ctx.fillStyle = '#888';
+  ctx.fillText(`WAVE REACHED: ${state.wave}`, CX, CY + 40);
+
+  ctx.font = '9px "Press Start 2P"';
+  ctx.fillStyle = '#fff';
+  const blink = Math.floor(Date.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText('PRESS SPACE OR CLICK TO RESTART', CX, CY + 78);
+
+  ctx.restore();
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = e.clientX - r.left;
+  mouse.y = e.clientY - r.top;
+});
+
+canvas.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  handleAction();
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    handleAction();
+  }
+});
+
+function handleAction() {
+  if (state.phase === 'start' || state.phase === 'gameover') {
+    resetGame();
+  } else if (state.phase === 'playing') {
+    player.shoot();
+  }
+}
+
+function resetGame() {
+  state.phase = 'playing';
+  state.score = 0;
+  state.lives = 3;
+  state.wave = 1;
+  state.killCount = 0;
+  state.waveKillTarget = 8;
+  state.invincibleTimer = 0;
+  projectiles.length = 0;
+  enemies.length = 0;
+  particles.length = 0;
+  spawn.timer = 0;
+  waveBanner = 0;
+}
+
+// ── Stars background ──────────────────────────────────────────────────────────
+const stars = Array.from({ length: 80 }, () => ({
+  x: Math.random() * W,
+  y: Math.random() * H,
+  r: Math.random() * 1.2 + 0.2,
+  a: Math.random()
+}));
+
+function drawStars() {
+  for (const s of stars) {
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,255,255,${s.a})`;
+    ctx.fill();
+  }
+}
+
+// ── Main Loop ─────────────────────────────────────────────────────────────────
+function loop(ts) {
+  const dt = Math.min(ts - state.lastTime, 100);
+  state.lastTime = ts;
+
+  ctx.fillStyle = '#050510';
+  ctx.fillRect(0, 0, W, H);
+  drawStars();
+
+  if (state.phase === 'start') {
+    drawStart();
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  if (state.phase === 'gameover') {
+    // still draw existing particles fading
+    for (const p of particles) { p.update(dt); p.draw(); }
+    particles.splice(0, particles.length, ...particles.filter(p => !p.dead));
+    drawGameOver();
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  // Playing
+  player.update(dt);
+  spawn.update(dt);
+
+  if (state.invincibleTimer > 0) state.invincibleTimer -= dt;
+
+  for (const p of projectiles) p.update(dt);
+  for (const e of enemies) e.update(dt);
+  for (const p of particles) p.update(dt);
+
+  checkCollisions();
+
+  projectiles.splice(0, projectiles.length, ...projectiles.filter(p => !p.dead));
+  enemies.splice(0, enemies.length, ...enemies.filter(e => !e.dead));
+  particles.splice(0, particles.length, ...particles.filter(p => !p.dead));
+
+  // Draw
+  for (const p of particles) p.draw();
+  for (const e of enemies) e.draw();
+  for (const p of projectiles) p.draw();
+  player.draw();
+
+  drawHUD();
+  updateWave(dt);
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(ts => { state.lastTime = ts; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
